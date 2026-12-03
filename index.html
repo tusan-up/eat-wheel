@@ -188,4 +188,378 @@
       <span>最近 <input type="number" id="avoidInput" min="0" max="10" inputmode="numeric"> 次不出现</span>
     </div>
 
- 
+    <div class="sub-title">菜品列表（数字为权重，越大越容易被抽中）</div>
+    <div class="item-list" id="itemList"></div>
+
+    <div class="add-row">
+      <input id="newName" maxlength="12" placeholder="添加菜品，如 麻辣烫">
+      <button id="btnAdd">添加</button>
+    </div>
+
+    <div class="sub-title">最近结果</div>
+    <div class="history" id="historyList"></div>
+
+    <div class="tip">数据只保存在本机浏览器里，换设备或清理浏览器数据会丢失。</div>
+  </div>
+</section>
+
+<script>
+(function(){
+  'use strict';
+
+  const NS = 'http://www.w3.org/2000/svg';
+  const KEY = 'eat-wheel-v1';
+  const CX = 50, CY = 50, R = 47;
+  const COLORS = [
+    '#FF6B6B','#FFA94D','#FFD43B','#69DB7C','#38D9A9','#4DABF7',
+    '#9775FA','#F783AC','#FF922B','#63E6BE','#74C0FC','#B197FC',
+    '#FFC078','#8CE99A','#66D9E8','#E599F7'
+  ];
+
+  /* ---------- 工具 ---------- */
+  function uid(){ return Math.random().toString(36).slice(2, 9); }
+  function esc(s){
+    return String(s).replace(/[&<>"']/g, c => (
+      {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]
+    ));
+  }
+  function rand(){
+    if (window.crypto && crypto.getRandomValues) {
+      const a = new Uint32Array(1);
+      crypto.getRandomValues(a);
+      return a[0] / 4294967296;
+    }
+    return Math.random();
+  }
+  // 角度从正上方开始，顺时针
+  function polar(r, deg){
+    const rad = (deg - 90) * Math.PI / 180;
+    return [CX + r * Math.cos(rad), CY + r * Math.sin(rad)];
+  }
+
+  /* ---------- 数据 ---------- */
+  const DEFAULT_NAMES = [
+    '兰州牛肉面','黄焖鸡米饭','麻辣烫','盖浇饭','饺子','沙拉轻食',
+    '汉堡','蛋炒饭','日式拉面','火锅','寿司','酸菜鱼'
+  ];
+
+  let state = { items: [], history: [], avoidRepeat: 2 };
+
+  function defaultItems(){
+    return DEFAULT_NAMES.map(n => ({ id: uid(), name: n, weight: 3, on: true }));
+  }
+
+  function load(){
+    let saved = null;
+    try { saved = JSON.parse(localStorage.getItem(KEY) || 'null'); } catch(e){}
+    if (saved && Array.isArray(saved.items) && saved.items.length) {
+      state.items = saved.items.map(it => ({
+        id: it.id || uid(),
+        name: String(it.name || ''),
+        weight: Math.max(1, Math.min(10, Number(it.weight) || 3)),
+        on: it.on !== false
+      }));
+      state.history = Array.isArray(saved.history) ? saved.history : [];
+      const ar = Number(saved.avoidRepeat);
+      state.avoidRepeat = Number.isFinite(ar) ? Math.max(0, Math.min(10, ar)) : 2;
+    } else {
+      state.items = defaultItems();
+      state.history = [];
+      state.avoidRepeat = 2;
+    }
+  }
+
+  function save(){
+    try {
+      localStorage.setItem(KEY, JSON.stringify({
+        items: state.items,
+        history: state.history.slice(0, 60),
+        avoidRepeat: state.avoidRepeat
+      }));
+    } catch(e){}
+  }
+
+  /* ---------- 转盘渲染 ---------- */
+  let sectors = [];        // [{id, a0, a1, mid}]
+  let spinning = false;
+  let rotation = 0;
+  let pendingRender = false;
+  let renderTimer = null;
+
+  function sectorPath(a0, a1){
+    if (a1 - a0 >= 359.999) {
+      return `M ${CX} ${CY-R} A ${R} ${R} 0 1 1 ${CX} ${CY+R} A ${R} ${R} 0 1 1 ${CX} ${CY-R} Z`;
+    }
+    const [x0, y0] = polar(R, a0);
+    const [x1, y1] = polar(R, a1);
+    const large = (a1 - a0) > 180 ? 1 : 0;
+    return `M ${CX} ${CY} L ${x0.toFixed(3)} ${y0.toFixed(3)} A ${R} ${R} 0 ${large} 1 ${x1.toFixed(3)} ${y1.toFixed(3)} Z`;
+  }
+
+  function renderWheel(){
+    if (spinning) { pendingRender = true; return; }
+    const g = document.getElementById('wheelG');
+    while (g.firstChild) g.removeChild(g.firstChild);
+    sectors = [];
+
+    const bg = document.createElementNS(NS, 'circle');
+    bg.setAttribute('cx', CX); bg.setAttribute('cy', CY); bg.setAttribute('r', R);
+    bg.setAttribute('fill', '#20242e');
+    g.appendChild(bg);
+
+    const enabled = state.items.filter(it => it.on && it.name.trim());
+    if (!enabled.length) {
+      const t = document.createElementNS(NS, 'text');
+      t.setAttribute('x', CX); t.setAttribute('y', CY);
+      t.setAttribute('text-anchor', 'middle');
+      t.setAttribute('dominant-baseline', 'central');
+      t.setAttribute('fill', '#78808f');
+      t.setAttribute('font-size', '5');
+      t.textContent = '先去设置里加几个菜';
+      g.appendChild(t);
+      return;
+    }
+
+    const total = enabled.reduce((s, it) => s + it.weight, 0);
+    const n = enabled.length;
+    const maxChars = n <= 8 ? 7 : (n <= 12 ? 5 : 4);
+    const fontSize = Math.max(2.6, Math.min(4.4, 42 / n));
+
+    let acc = 0;
+    enabled.forEach((it, i) => {
+      const a0 = acc / total * 360;
+      acc += it.weight;
+      const a1 = acc / total * 360;
+      const mid = (a0 + a1) / 2;
+      sectors.push({ id: it.id, a0, a1, mid });
+
+      const p = document.createElementNS(NS, 'path');
+      p.setAttribute('d', sectorPath(a0, a1));
+      p.setAttribute('fill', COLORS[i % COLORS.length]);
+      p.setAttribute('stroke', '#12141a');
+      p.setAttribute('stroke-width', '0.4');
+      g.appendChild(p);
+
+      const label = it.name.length > maxChars ? it.name.slice(0, maxChars) + '…' : it.name;
+      const [tx, ty] = polar(R * 0.63, mid);
+      const t = document.createElementNS(NS, 'text');
+      t.setAttribute('x', tx.toFixed(2));
+      t.setAttribute('y', ty.toFixed(2));
+      t.setAttribute('text-anchor', 'middle');
+      t.setAttribute('dominant-baseline', 'central');
+      t.setAttribute('transform', `rotate(${mid.toFixed(2)} ${tx.toFixed(2)} ${ty.toFixed(2)})`);
+      t.setAttribute('font-size', fontSize.toFixed(2));
+      t.setAttribute('font-weight', '700');
+      t.setAttribute('fill', '#16181d');
+      t.textContent = label;
+      g.appendChild(t);
+    });
+
+    const hub = document.createElementNS(NS, 'circle');
+    hub.setAttribute('cx', CX); hub.setAttribute('cy', CY); hub.setAttribute('r', 6);
+    hub.setAttribute('fill', '#0f1116');
+    hub.setAttribute('stroke', 'rgba(255,255,255,.18)');
+    hub.setAttribute('stroke-width', '0.6');
+    g.appendChild(hub);
+  }
+
+  /* ---------- 抽取 ---------- */
+  function getPool(){
+    const enabled = state.items.filter(it => it.on && it.name.trim());
+    if (state.avoidRepeat > 0 && state.history.length) {
+      const recent = new Set();
+      const cnt = Math.min(state.avoidRepeat, state.history.length);
+      for (let i = 0; i < cnt; i++) recent.add(state.history[i].name);
+      const filtered = enabled.filter(it => !recent.has(it.name));
+      if (filtered.length) return filtered;
+    }
+    return enabled;
+  }
+
+  function pickWeighted(pool){
+    const total = pool.reduce((s, it) => s + it.weight, 0);
+    let r = rand() * total;
+    for (const it of pool) {
+      r -= it.weight;
+      if (r < 0) return it;
+    }
+    return pool[pool.length - 1];
+  }
+
+  function spin(){
+    if (spinning) return;
+    const pool = getPool();
+    if (!pool.length) { openSheet(); return; }
+
+    const target = pickWeighted(pool);
+    const sec = sectors.find(s => s.id === target.id);
+    if (!sec) { renderWheel(); return; }
+
+    spinning = true;
+    const btn = document.getElementById('btnSpin');
+    btn.disabled = true;
+    btn.textContent = '转动中…';
+
+    const curMod = ((rotation % 360) + 360) % 360;
+    const targetMod = (360 - sec.mid) % 360;
+    const delta = (targetMod - curMod + 360) % 360;
+    const turns = 4 + Math.floor(rand() * 3);   // 4~6 圈
+    const final = rotation + turns * 360 + delta;
+    const dur = 3400;
+
+    const g = document.getElementById('wheelG');
+    g.style.transition = 'none';
+    g.style.transform = `rotate(${rotation}deg)`;
+    void g.getBoundingClientRect();
+
+    g.style.transition = `transform ${dur}ms cubic-bezier(.16,.72,.16,1)`;
+    g.style.transform = `rotate(${final}deg)`;
+    rotation = final;
+
+    setTimeout(() => {
+      g.style.transition = 'none';
+      rotation = ((rotation % 360) + 360) % 360;
+      g.style.transform = `rotate(${rotation}deg)`;
+      void g.getBoundingClientRect();
+
+      spinning = false;
+      btn.disabled = false;
+      btn.textContent = '再转一次';
+
+      finish(target);
+
+      if (pendingRender) { pendingRender = false; renderWheel(); }
+    }, dur + 80);
+  }
+
+  function finish(item){
+    state.history.unshift({ name: item.name, ts: Date.now() });
+    if (state.history.length > 60) state.history.length = 60;
+    save();
+
+    const res = document.getElementById('result');
+    res.textContent = item.name;
+    res.classList.remove('pop');
+    void res.offsetWidth;
+    res.classList.add('pop');
+
+    renderHistory();
+  }
+
+  /* ---------- 设置面板 ---------- */
+  function renderItems(){
+    const list = document.getElementById('itemList');
+    list.innerHTML = state.items.map(it => `
+      <div class="item${it.on ? '' : ' off'}" data-id="${esc(it.id)}">
+        <button class="tg${it.on ? ' on' : ''}" data-act="toggle">${it.on ? '开' : '关'}</button>
+        <input class="nm" data-act="name" maxlength="12" value="${esc(it.name)}">
+        <input class="wt" data-act="weight" type="number" min="1" max="10" inputmode="numeric" value="${it.weight}">
+        <button class="rm" data-act="remove">✕</button>
+      </div>
+    `).join('') || '<div class="empty">还没有菜品，在下面添加吧。</div>';
+  }
+
+  function renderHistory(){
+    const el = document.getElementById('historyList');
+    if (!state.history.length) {
+      el.innerHTML = '<div class="empty">还没有抽过。</div>';
+      return;
+    }
+    el.innerHTML = state.history.slice(0, 12).map(h => {
+      const d = new Date(h.ts);
+      const time = `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+      return `<div class="h-item"><span>${esc(h.name)}</span><span>${time}</span></div>`;
+    }).join('');
+  }
+
+  function openSheet(){
+    document.getElementById('avoidInput').value = state.avoidRepeat;
+    renderItems();
+    renderHistory();
+    document.getElementById('mask').classList.add('open');
+    document.getElementById('settingsSheet').classList.add('open');
+  }
+  function closeSheet(){
+    document.getElementById('mask').classList.remove('open');
+    document.getElementById('settingsSheet').classList.remove('open');
+    renderWheel();
+  }
+
+  /* ---------- 事件绑定 ---------- */
+  document.getElementById('btnSettings').addEventListener('click', openSheet);
+  document.getElementById('btnDone').addEventListener('click', closeSheet);
+  document.getElementById('mask').addEventListener('click', closeSheet);
+  document.getElementById('btnSpin').addEventListener('click', spin);
+
+  // 点击轮盘也能转
+  document.getElementById('wheel').addEventListener('click', spin);
+
+  document.getElementById('avoidInput').addEventListener('input', function(){
+    const v = Math.max(0, Math.min(10, Number(this.value) || 0));
+    state.avoidRepeat = v;
+    save();
+  });
+
+  document.getElementById('itemList').addEventListener('click', function(e){
+    const btn = e.target.closest('button');
+    if (!btn) return;
+    const row = btn.closest('.item');
+    const item = state.items.find(i => i.id === row.dataset.id);
+    if (!item) return;
+
+    const act = btn.dataset.act;
+    if (act === 'toggle') {
+      item.on = !item.on;
+    } else if (act === 'remove') {
+      state.items = state.items.filter(i => i.id !== item.id);
+    } else {
+      return;
+    }
+    save();
+    renderItems();
+    renderWheel();
+  });
+
+  document.getElementById('itemList').addEventListener('input', function(e){
+    const inp = e.target;
+    const row = inp.closest('.item');
+    if (!row) return;
+    const item = state.items.find(i => i.id === row.dataset.id);
+    if (!item) return;
+
+    if (inp.dataset.act === 'name') {
+      item.name = inp.value;
+    } else if (inp.dataset.act === 'weight') {
+      item.weight = Math.max(1, Math.min(10, Number(inp.value) || 1));
+    }
+    save();
+
+    clearTimeout(renderTimer);
+    renderTimer = setTimeout(renderWheel, 400);
+  });
+
+  function addItem(){
+    const input = document.getElementById('newName');
+    const name = input.value.trim();
+    if (!name) return;
+    if (state.items.length >= 40) return;
+    state.items.push({ id: uid(), name, weight: 3, on: true });
+    input.value = '';
+    save();
+    renderItems();
+    renderWheel();
+  }
+
+  document.getElementById('btnAdd').addEventListener('click', addItem);
+  document.getElementById('newName').addEventListener('keydown', function(e){
+    if (e.key === 'Enter') { e.preventDefault(); addItem(); }
+  });
+
+  /* ---------- 启动 ---------- */
+  load();
+  renderWheel();
+  renderHistory();
+})();
+</script>
+</body>
+</html>
